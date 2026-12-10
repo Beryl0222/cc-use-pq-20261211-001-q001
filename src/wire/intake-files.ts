@@ -3,7 +3,7 @@ import { open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fields, id, list, natural, order, unique } from "../catalog/schema.js";
 import { BookIntake, type Book, type IntakeFault } from "./book.js";
-import { FrameReader, hash, type Span } from "./frame.js";
+import { FrameReader, hash, type Span, type WireItem } from "./frame.js";
 
 const maxInput = 8 * 1024 * 1024;
 interface StreamFile {
@@ -16,7 +16,7 @@ export interface FileStamp {
   digest: string;
 }
 
-async function restricted(directory: string, location: string) {
+export async function resolveStreamPath(directory: string, location: string) {
   if (isAbsolute(location)) {
     throw new Error("stream path must be relative");
   }
@@ -45,7 +45,7 @@ export async function readJson(location: string) {
   }
 }
 
-async function inventory(file: string) {
+export async function loadInventory(file: string) {
   const document = fields(await readJson(file), ["streams"], "stream inventory");
   const entries = list(document.streams, 80, raw => {
     const row = fields(raw, ["source", "file"], "stream path");
@@ -59,16 +59,17 @@ async function inventory(file: string) {
   return { directory, entries: entries.sort((a, b) => order(a.source, b.source)) };
 }
 
-async function readStream(directory: string, entry: StreamFile, width: number) {
-  const file = await open(await restricted(directory, entry.file), "r");
+export async function readFrameStream(
+  directory: string, entry: StreamFile, width: number, emit: (item: WireItem) => void,
+): Promise<FileStamp> {
+  const file = await open(await resolveStreamPath(directory, entry.file), "r");
   try {
     const before = await file.stat({ bigint: true });
     if (!before.isFile() || before.size > BigInt(maxInput)) {
       throw new Error("stream exceeds file bound");
     }
     const digest = createHash("sha256");
-    const intake = new BookIntake();
-    const reader = new FrameReader(entry.source, item => intake.receive(item));
+    const reader = new FrameReader(entry.source, emit);
     const buffer = Buffer.alloc(width);
     let size = 0;
     while (size < Number(before.size)) {
@@ -86,25 +87,30 @@ async function readStream(directory: string, entry: StreamFile, width: number) {
       throw new Error("source changed during read");
     }
     reader.finish();
-    intake.finish();
-    return { stamp: { source: entry.source, size, digest: digest.digest("hex") },
-      books: intake.books, faults: intake.faults };
+    return { source: entry.source, size, digest: digest.digest("hex") };
   } finally {
     await file.close();
   }
+}
+
+async function readStream(directory: string, entry: StreamFile, width: number) {
+  const intake = new BookIntake();
+  const stamp = await readFrameStream(directory, entry, width, item => intake.receive(item));
+  intake.finish();
+  return { stamp, books: intake.books, faults: intake.faults };
 }
 
 export async function collectBooks(file: string, width: number) {
   if (natural(width, "read width", 65_536) === 0) {
     throw new Error("read width must be positive");
   }
-  const { directory, entries } = await inventory(file);
+  const { directory, entries } = await loadInventory(file);
   const books: Book[] = [];
   const faults: IntakeFault[] = [];
   const stamps: FileStamp[] = [];
   const files = new Set<string>();
   for (const entry of entries) {
-    const target = await restricted(directory, entry.file);
+    const target = await resolveStreamPath(directory, entry.file);
     if (files.has(target)) {
       throw new Error("same source file is listed more than once");
     }
@@ -118,14 +124,14 @@ export async function collectBooks(file: string, width: number) {
 }
 
 export async function evidence(file: string, stamp: FileStamp, span: Span) {
-  const { directory, entries } = await inventory(file);
+  const { directory, entries } = await loadInventory(file);
   const entry = entries.find(item => item.source === span.source);
   if (!entry || span.source !== stamp.source ||
       !Number.isInteger(span.start) || !Number.isInteger(span.end) ||
       span.start < 0 || span.end <= span.start || span.end > stamp.size) {
     throw new Error("invalid recorded evidence range");
   }
-  const source = await open(await restricted(directory, entry.file), "r");
+  const source = await open(await resolveStreamPath(directory, entry.file), "r");
   try {
     const stat = await source.stat();
     if (!stat.isFile() || stat.size !== stamp.size || stat.size > maxInput) {

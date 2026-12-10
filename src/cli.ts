@@ -4,6 +4,7 @@ import { conditionLog, saveCondition } from "./custody/condition-log.js";
 import { issueUnloading, unloading, verifyUnloading } from "./custody/unloading.js";
 import { documentLedger, reconcileLedger } from "./dispatch/ledger.js";
 import { compareHandoffs } from "./dispatch/revisions.js";
+import { repackAudit, issueRepack, verifyRepack, type RepackSources } from "./custody/repack.js";
 import { id, natural } from "./catalog/schema.js";
 
 function options(values: string[]) {
@@ -31,6 +32,36 @@ function take(values: Map<string, string>, name: string, fallback?: string): str
   return value;
 }
 
+function takeOptionalFile(values: Map<string, string>, name: string): string | undefined {
+  const value = values.get(name);
+  if (value === undefined) {
+    return undefined;
+  }
+  values.delete(name);
+  return resolve(value);
+}
+
+function takeChanges(values: Map<string, string>): string {
+  const name = ["--changes", "--change", "--repack"].find(flag => values.has(flag));
+  if (!name) {
+    throw new Error("missing --changes");
+  }
+  return resolve(take(values, name));
+}
+
+function repackSources(values: Map<string, string>): RepackSources {
+  return {
+    report: resolve(take(values, "--report")),
+    changes: takeChanges(values),
+    width: number(take(values, "--width", "8192"), "read width"),
+    catalog: takeOptionalFile(values, "--catalog"),
+    inventory: takeOptionalFile(values, "--inventory"),
+    receipts: takeOptionalFile(values, "--receipts"),
+    credentials: takeOptionalFile(values, "--credentials"),
+    nextReceipts: takeOptionalFile(values, "--next-receipts"),
+  };
+}
+
 function number(value: string, label: string) {
   if (!/^(0|[1-9][0-9]{0,8})$/.test(value)) {
     throw new Error("invalid " + label);
@@ -51,8 +82,31 @@ function ensureEmpty(args: Map<string, string>) {
 }
 
 async function main(argv: string[]) {
-  const [action, ...flags] = argv;
+  const [rawAction, ...flags] = argv;
+  const aliases: Record<string, string> = {
+    changes: "repack", "change": "repack",
+    "issue-changes": "issue-repack", "issue-change": "issue-repack",
+    "verify-changes": "verify-repack", "verify-change": "verify-repack",
+  };
+  const action = aliases[rawAction] ?? rawAction;
   const args = options(flags);
+
+  if (action === "repack" || action === "issue-repack" || action === "verify-repack") {
+    const sources = repackSources(args);
+    if (action === "verify-repack") {
+      const destination = resolve(take(args, "--out"));
+      ensureEmpty(args);
+      return verifyRepack(sources, destination);
+    }
+    const cutoff = number(take(args, "--at"), "repack cutoff");
+    if (action === "issue-repack") {
+      const destination = resolve(take(args, "--out"));
+      ensureEmpty(args);
+      return issueRepack(sources, cutoff, destination);
+    }
+    ensureEmpty(args);
+    return repackAudit(sources, cutoff);
+  }
 
   if (action === "compare") {
     const before = resolve(take(args, "--before"));

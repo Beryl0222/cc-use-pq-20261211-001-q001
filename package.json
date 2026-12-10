@@ -10,6 +10,7 @@
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "acceptance": "npm run build && node dist/tests/accept.js",
+    "acceptance-repack": "npm run build && node dist/tests/repack-accept.js",
     "loan-vault": "node dist/src/cli.js"
   },
   "devDependencies": {
